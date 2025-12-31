@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Thunder (Mobile Tuned)</title>
+<style>
+    body { 
+        margin: 0; 
+        overflow: hidden; 
+        background-color: #050505;
+        /* スマホのアドレスバー対策（画面の高さを正確に取得） */
+        height: 100dvh; 
+        /* タッチ時のハイライトなどを無効化 */
+        -webkit-tap-highlight-color: transparent;
+        touch-action: none;
+    }
+    canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+
+<script>
+/* -----------------------------------------------
+   Audio System (変更なし)
+----------------------------------------------- */
+const AudioContext = window.AudioContext || window.webkitAudioContext;
+let audioCtx;
+let distortionCurves = {};
+
+function initAudio() {
+    if (audioCtx) return;
+    try {
+        audioCtx = new AudioContext();
+    } catch (e) { console.warn(e); }
+}
+
+function getDistortionCurve(amount) {
+    const key = Math.floor(amount / 10) * 10;
+    if (distortionCurves[key]) return distortionCurves[key];
+    const k = key;
+    const n_samples = 44100;
+    const curve = new Float32Array(n_samples);
+    const deg = Math.PI / 180;
+    for (let i = 0; i < n_samples; ++i) {
+        const x = i * 2 / n_samples - 1;
+        curve[i] = (3 + k) * x * 20 * deg / (Math.PI + k * Math.abs(x));
+    }
+    distortionCurves[key] = curve;
+    return curve;
+}
+
+function playThunder(panX, intensity) {
+    if (!audioCtx) return;
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(e => {});
+
+    try {
+        const t = audioCtx.currentTime;
+        const duration = 2.0 + (1.0 - intensity) * 3.0;
+        const baseFreq = 100 + intensity * 6000;
+        const endFreq = 20 + intensity * 80;
+        const distortionAmount = 50 + intensity * 800;
+        const attackTime = 0.01 + (1.0 - intensity) * 0.4;
+        
+        const bufferSize = audioCtx.sampleRate * duration;
+        const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+        const data = buffer.getChannelData(0);
+
+        let lastOut = 0;
+        const smoothing = 0.02 + (1.0 - intensity) * 0.05; 
+        for (let i = 0; i < bufferSize; i++) {
+            const white = Math.random() * 2 - 1;
+            data[i] = (lastOut + (smoothing * white)) / (1 + smoothing);
+            lastOut = data[i];
+            data[i] *= 3.5; 
+        }
+
+        const source = audioCtx.createBufferSource();
+        source.buffer = buffer;
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(baseFreq, t);
+        filter.frequency.exponentialRampToValueAtTime(endFreq, t + (duration * 0.3));
+        const shaper = audioCtx.createWaveShaper();
+        shaper.curve = getDistortionCurve(distortionAmount);
+        shaper.oversample = '4x';
+        const gain = audioCtx.createGain();
+        gain.gain.setValueAtTime(0, t);
+        gain.gain.linearRampToValueAtTime(1.0, t + attackTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+        const panner = audioCtx.createStereoPanner();
+        let panVal = (panX / window.innerWidth) * 2 - 1;
+        panner.pan.value = Math.max(-0.8, Math.min(0.8, panVal));
+
+        source.connect(filter); filter.connect(shaper); shaper.connect(gain);
+        gain.connect(panner); panner.connect(audioCtx.destination);
+        source.start();
+    } catch (e) { }
+}
+
+/* -----------------------------------------------
+   Visual System (スマホ向け調整入り)
+----------------------------------------------- */
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+let w, h;
+let bolts = [];
+let skyFlash = 0.0;
+const pixelRatio = 1; 
+
+function resize() {
+    // スマホのアドレスバー対策を含めた正確なサイズ取得
+    w = canvas.width = window.innerWidth * pixelRatio;
+    h = canvas.height = window.innerHeight * pixelRatio;
+    canvas.style.width = window.innerWidth + 'px';
+    canvas.style.height = window.innerHeight + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+class LightningBolt {
+    constructor(targetX, targetY, intensity) {
+        this.segments = [];
+        this.life = 1.0; 
+        this.intensity = intensity;
+        
+        // 【調整ポイント】スマホ画面でのスケーリング係数を計算
+        // 画面の短い辺が600pxより小さい場合、雷を全体的に少し小さくする
+        const shortSide = Math.min(w, h);
+        let mobileScale = 1.0;
+        if (shortSide < 600) {
+            // 例: 幅375pxなら約0.7倍のサイズ感にする
+            mobileScale = Math.max(0.7, shortSide / 600);
+        }
+
+        let tx = targetX * pixelRatio;
+        let ty = targetY * pixelRatio;
+        
+        // 開始位置の横方向のばらつきも少し抑える
+        let startX = tx + (Math.random() - 0.5) * w * 0.8 * mobileScale;
+        let startY = -100 * pixelRatio * mobileScale; 
+        
+        // 太さと広がり（ジグザグ具合）にスケールを適用して小さくする
+        let rootWidth = (1.5 + intensity * 3.5) * pixelRatio * mobileScale;
+        // initialDisplaceの基本値も少し下げて調整
+        let initialDisplace = (180 + intensity * 250) * pixelRatio * mobileScale;
+        
+        this.generate(startX, startY, tx, ty, initialDisplace, rootWidth, mobileScale);
+    }
+
+    // mobileScaleを受け取るように変更
+    generate(x1, y1, x2, y2, displace, width, mobileScale) {
+        // 細かさの制限にもスケールを適用
+        if (displace < 9 * pixelRatio * mobileScale) { 
+            this.segments.push({ x1, y1, x2, y2, width });
+            return;
+        }
+
+        let midX = (x1 + x2) / 2;
+        let midY = (y1 + y2) / 2;
+        let offset = (Math.random() - 0.5) * displace * 1.3;
+        midX += offset;
+        midY += offset;
+
+        let nextWidth = width * 0.85; 
+        // 最小幅もスケールに合わせて調整
+        if (nextWidth < 0.5 * pixelRatio * mobileScale) nextWidth = 0.5 * pixelRatio * mobileScale;
+
+        this.generate(x1, y1, midX, midY, displace / 2, width, mobileScale);
+        this.generate(midX, midY, x2, y2, displace / 2, nextWidth, mobileScale);
+
+        const branchProb = 0.2 + this.intensity * 0.3;
+        if (Math.random() < branchProb && displace > 15 * pixelRatio * mobileScale) {
+            let angle = Math.atan2(y2 - y1, x2 - x1);
+            let branchAngle = angle + (Math.random() * 3.0 - 1.5); 
+            let len = Math.sqrt(Math.pow(x2-x1, 2) + Math.pow(y2-y1, 2));
+            let branchLen = len * (0.4 + Math.random() * 0.5);
+            let bx = midX + Math.cos(branchAngle) * branchLen;
+            let by = midY + Math.sin(branchAngle) * branchLen;
+            this.generate(midX, midY, bx, by, displace * 0.7, width * 0.6, mobileScale);
+        }
+    }
+
+    draw() {
+        if (this.life <= 0) return;
+        const alpha = this.life;
+        
+        ctx.lineCap = 'round';
+        for (let i = 0; i < this.segments.length; i++) {
+            let seg = this.segments[i];
+            ctx.beginPath();
+            ctx.strokeStyle = `rgba(255, 255, 255, ${alpha})`;
+            ctx.lineWidth = seg.width;
+            ctx.moveTo(seg.x1, seg.y1);
+            ctx.lineTo(seg.x2, seg.y2);
+            ctx.stroke();
+        }
+        this.life -= 0.1 + Math.random() * 0.1;
+    }
+}
+
+function spawnLightning(tx, ty, soundEnabled = true) {
+    const intensity = Math.random(); 
+
+    if (soundEnabled) {
+        initAudio();
+        playThunder(tx, intensity);
+    }
+    
+    bolts.push(new LightningBolt(tx, ty, intensity));
+    skyFlash = 0.3 + (intensity * 0.7); 
+}
+
+function animate() {
+    if (skyFlash > 0.01) {
+        let val = Math.floor(skyFlash * 220);
+        ctx.fillStyle = `rgb(${val}, ${val}, ${val + 20})`;
+        skyFlash *= 0.75; 
+    } else {
+        ctx.fillStyle = 'rgb(0, 0, 0)';
+    }
+    
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'lighter'; 
+    
+    for (let i = bolts.length - 1; i >= 0; i--) {
+        bolts[i].draw();
+        if (bolts[i].life <= 0) {
+            bolts.splice(i, 1);
+        }
+    }
+    
+    ctx.globalCompositeOperation = 'source-over';
+    requestAnimationFrame(animate);
+}
+
+window.addEventListener('mousedown', e => spawnLightning(e.clientX, e.clientY, true));
+// スマホでのタッチ操作をよりスムーズに
+window.addEventListener('touchstart', e => {
+    // ピンチズームなどを防ぐための設定を追加
+    if (e.touches.length > 1) {
+         e.preventDefault();
+    }
+}, {passive: false});
+
+window.addEventListener('touchend', e => {
+    // タッチ終了時に雷を発生させる（誤作動防止のため少し変えてみました）
+    // もし反応が悪い場合は元のtouchstartでの発生に戻してください
+    initAudio(); // iOSのオーディオ制限対策
+    for(let i=0; i<e.changedTouches.length; i++) {
+        spawnLightning(e.changedTouches[i].clientX, e.changedTouches[i].clientY, true);
+    }
+});
+
+// Demo
+setTimeout(() => spawnLightning(w/2, h/2, false), 500);
+
+animate();
+</script>
+</body>
+</html>
